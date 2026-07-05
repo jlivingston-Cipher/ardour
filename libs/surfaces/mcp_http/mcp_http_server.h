@@ -27,6 +27,8 @@
 
 #include <libwebsockets.h>
 
+#include "mcp_auth.h"
+
 namespace PBD
 {
 class EventLoop;
@@ -43,7 +45,32 @@ namespace ArdourSurface
 class MCPHttpServer
 {
 public:
-	MCPHttpServer (ARDOUR::Session&, uint16_t port, int debug_level, PBD::EventLoop* event_loop);
+	/* All server-affecting configuration in one value, so the surface
+	 * (MCPHttp) can pass a snapshot at start() and security-relevant
+	 * fields are fixed for the lifetime of the lws_context. */
+	struct Config {
+		Config ()
+			: port (4820)
+			, debug_level (0)
+			, bind_address ("127.0.0.1")
+			, gate_confirm (true)
+			, rate_burst (40)
+			, rate_per_sec (20)
+		{}
+
+		uint16_t    port;
+		int         debug_level;
+		std::string bind_address;
+		std::string auth_token;
+		std::string tls_cert;
+		std::string tls_key;
+		std::string audit_path;
+		bool        gate_confirm;
+		uint32_t    rate_burst;
+		uint32_t    rate_per_sec;
+	};
+
+	MCPHttpServer (ARDOUR::Session&, const Config&, PBD::EventLoop* event_loop);
 	~MCPHttpServer ();
 
 	int  start ();
@@ -53,8 +80,18 @@ public:
 
 private:
 	struct ClientContext {
+		ClientContext ()
+			: mcp_post (false)
+			, have_response (false)
+			, authorized (false)
+			, is_loopback (true)
+		{}
+
 		bool        mcp_post;
 		bool        have_response;
+		bool        authorized;   /* set once per request after auth check */
+		bool        is_loopback;  /* peer connected over loopback */
+		std::string peer;         /* "ip:port" or "local" */
 		std::string request_body;
 		std::string response_body;
 	};
@@ -62,6 +99,7 @@ private:
 	typedef std::unordered_map<struct lws*, ClientContext> ClientMap;
 
 	ARDOUR::Session&                 _session;
+	Config                           _config;
 	uint16_t                         _port;
 	std::atomic<int>                 _debug_level;
 	PBD::EventLoop*                  _event_loop;
@@ -71,6 +109,12 @@ private:
 	ClientMap                        _clients;
 	std::thread                      _service_thread;
 	bool                             _running;
+
+	/* P0.1 hardening state. _audit is mutable because dispatch_jsonrpc()
+	 * is const but must append audit records for gated/executed calls. */
+	McpAuth              _auth;
+	McpRateLimit         _rate;
+	mutable McpAudit     _audit;
 
 	void run ();
 
@@ -83,11 +127,23 @@ private:
 	int handle_http_body_completion (struct lws*, ClientContext&);
 	int handle_http_writeable (struct lws*, ClientContext&);
 
-	int send_json_headers (struct lws*);
+	int send_json_headers (struct lws*, unsigned int status = 200);
 	int send_http_status (struct lws*, unsigned int);
 	int write_json_response (struct lws*, ClientContext&);
 
-	std::string dispatch_jsonrpc (const std::string&) const;
+	/* P0.1 helpers */
+	std::string peer_of (struct lws*) const;
+	bool        peer_is_loopback (struct lws*) const;
+	std::string authorization_header (struct lws*) const;
+	/* Runs rate-limit + auth for a request; on failure fills ctx with a
+	 * ready JSON-RPC error body + HTTP status and returns false. */
+	bool        gate_request (struct lws*, ClientContext&, unsigned int& http_status);
+	static double monotonic_seconds ();
+	static std::string iso8601_now ();
+
+	/* dispatch now receives the peer/authorized context so it can audit
+	 * and enforce destructive-op confirmation. */
+	std::string dispatch_jsonrpc (const std::string&, const ClientContext&) const;
 
 	static int lws_callback (struct lws*, enum lws_callback_reasons, void*, void*, size_t);
 };

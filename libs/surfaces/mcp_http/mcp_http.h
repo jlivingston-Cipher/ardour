@@ -52,6 +52,12 @@ public:
 		DebugVerbose = 2
 	};
 
+	/* P0.1: how destructive tools are gated. */
+	enum GateMode {
+		GateConfirm = 0, /* destructive calls require confirm:true or dry_run:true (default) */
+		GateOff     = 1  /* legacy behaviour: execute immediately (loopback-only, discouraged) */
+	};
+
 	MCPHttp (ARDOUR::Session&);
 	virtual ~MCPHttp ();
 
@@ -82,6 +88,51 @@ public:
 		return _debug_level;
 	}
 
+	/* ---- P0.1 hardening configuration ---- */
+
+	void               set_bind_address (const std::string&);
+	const std::string& bind_address () const
+	{
+		return _bind_address;
+	}
+
+	/* Shared-secret bearer token. Empty means "fall back to
+	 * ARDOUR_MCP_TOKEN env, else disabled". */
+	void               set_auth_token (const std::string&);
+	const std::string& auth_token () const
+	{
+		return _auth_token;
+	}
+	/* True when a token is configured OR present in the environment. */
+	bool auth_enabled () const;
+
+	void set_tls (const std::string& cert_path, const std::string& key_path);
+	const std::string& tls_cert () const { return _tls_cert; }
+	const std::string& tls_key () const { return _tls_key; }
+	bool tls_enabled () const
+	{
+		return !_tls_cert.empty () && !_tls_key.empty ();
+	}
+
+	void               set_audit_path (const std::string&);
+	const std::string& audit_path () const
+	{
+		return _audit_path;
+	}
+
+	void     set_gate_mode (int);
+	int      gate_mode () const { return _gate_mode; }
+
+	void     set_rate_limit (uint32_t burst, uint32_t per_sec);
+	uint32_t rate_burst () const { return _rate_burst; }
+	uint32_t rate_per_sec () const { return _rate_per_sec; }
+
+	/* Mint a fresh cryptographically-random URL-safe bearer token for the
+	 * GUI "Generate" button. Does not install it; the caller decides. */
+	std::string generate_token () const;
+
+	bool is_loopback_bind () const;
+
 	std::string endpoint_url () const;
 	std::string protocol_name () const;
 
@@ -90,11 +141,26 @@ private:
 	int  stop ();
 	void build_gui ();
 
+	/* Rebuild and hand the current configuration to a (re)started
+	 * server. Returns false and logs if the configuration is unsafe
+	 * (e.g. non-loopback bind without a token). */
+	bool config_is_safe (std::string& why) const;
+
 	std::unique_ptr<MCPHttpServer> _server;
 	uint16_t                       _port;
 	int                            _debug_level;
 	PBD::EventLoop*                _event_loop;
 	mutable void*                  _gui;
+
+	/* P0.1 configuration */
+	std::string _bind_address;
+	std::string _auth_token;
+	std::string _tls_cert;
+	std::string _tls_key;
+	std::string _audit_path;
+	int         _gate_mode;
+	uint32_t    _rate_burst;
+	uint32_t    _rate_per_sec;
 };
 
 } // namespace ArdourSurface

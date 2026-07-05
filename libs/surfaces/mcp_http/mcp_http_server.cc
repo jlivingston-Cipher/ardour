@@ -16,6 +16,8 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 
+// P0.1-HARDENING-APPLIED
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -23,6 +25,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <iomanip>
 #include <map>
@@ -3010,16 +3013,130 @@ region_info_json (
 
 } // namespace
 
-MCPHttpServer::MCPHttpServer (ARDOUR::Session& session, uint16_t port, int debug_level, PBD::EventLoop* event_loop)
+MCPHttpServer::MCPHttpServer (ARDOUR::Session& session, const Config& cfg, PBD::EventLoop* event_loop)
 	: _session (session)
-	, _port (port)
-	, _debug_level (clamp_debug_level (debug_level))
+	, _config (cfg)
+	, _port (cfg.port)
+	, _debug_level (clamp_debug_level (cfg.debug_level))
 	, _event_loop (event_loop)
 	, _context (0)
 	, _running (false)
+	, _rate ((double) cfg.rate_burst, (double) cfg.rate_per_sec)
 {
 	memset (_protocols, 0, sizeof (_protocols));
 	memset (&_info, 0, sizeof (_info));
+
+	/* P0.1 hardening: seed the auth token and open the audit log (an
+	 * empty audit path leaves auditing disabled). The rate limiter is
+	 * seeded from the Config in the initialiser list above. */
+	_auth.set_configured_token (cfg.auth_token);
+	_audit.open (cfg.audit_path);
+}
+
+/* ---- P0.1 hardening helpers (peer / header / clock / request gate) ---- */
+
+std::string
+MCPHttpServer::peer_of (struct lws* wsi) const
+{
+	char ip[64] = { 0 };
+	/* lws_get_peer_simple writes the numeric peer address. */
+	if (lws_get_peer_simple (wsi, ip, sizeof (ip)) && ip[0]) {
+		return std::string (ip);
+	}
+	return std::string ("local");
+}
+
+bool
+MCPHttpServer::peer_is_loopback (struct lws* wsi) const
+{
+	const std::string p = peer_of (wsi);
+	return p == "127.0.0.1" || p == "::1" || p == "local" ||
+	       p.compare (0, 4, "127.") == 0;
+}
+
+std::string
+MCPHttpServer::authorization_header (struct lws* wsi) const
+{
+	const int n = lws_hdr_total_length (wsi, WSI_TOKEN_HTTP_AUTHORIZATION);
+	if (n <= 0) {
+		return std::string ();
+	}
+	std::string v ((size_t) n + 1, '\0');
+	const int got = lws_hdr_copy (wsi, &v[0], (int) v.size (), WSI_TOKEN_HTTP_AUTHORIZATION);
+	if (got <= 0) {
+		return std::string ();
+	}
+	v.resize ((size_t) got);
+	return v;
+}
+
+double
+MCPHttpServer::monotonic_seconds ()
+{
+	using namespace std::chrono;
+	return duration_cast<duration<double>> (steady_clock::now ().time_since_epoch ()).count ();
+}
+
+std::string
+MCPHttpServer::iso8601_now ()
+{
+	std::time_t t = std::time (0);
+	struct tm   g;
+#ifdef _WIN32
+	gmtime_s (&g, &t);
+#else
+	gmtime_r (&t, &g);
+#endif
+	char buf[32];
+	std::strftime (buf, sizeof (buf), "%Y-%m-%dT%H:%M:%SZ", &g);
+	return std::string (buf);
+}
+
+/* The per-request gate: rate-limit then authenticate. On refusal it
+ * prepares a JSON-RPC error in ctx.response_body, sets *http_status,
+ * records an audit line, and returns false; the caller then flushes the
+ * prepared response with that HTTP status. */
+bool
+MCPHttpServer::gate_request (struct lws* wsi, ClientContext& ctx, unsigned int& http_status)
+{
+	ctx.peer        = peer_of (wsi);
+	ctx.is_loopback = peer_is_loopback (wsi);
+
+	/* Defence in depth: even though start() refuses to bind a public
+	 * address without a token, never serve an unauthenticated off-box
+	 * peer. */
+	if (!McpAuth::peer_permitted (ctx.is_loopback, _auth.enabled ())) {
+		http_status = 403;
+		ctx.response_body =
+		    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,"
+		    "\"message\":\"forbidden: authentication required for non-local access\"}}";
+		_audit.record (iso8601_now (), ctx.peer, "", "", "denied", "peer not permitted");
+		return false;
+	}
+
+	/* Rate limit per peer. */
+	if (!_rate.allow (ctx.peer, monotonic_seconds ())) {
+		http_status = 429;
+		ctx.response_body =
+		    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32029,"
+		    "\"message\":\"rate limit exceeded\"}}";
+		_audit.record (iso8601_now (), ctx.peer, "", "", "rate-limited", "");
+		return false;
+	}
+
+	/* Bearer token. */
+	if (!_auth.authorize (authorization_header (wsi))) {
+		http_status = 401;
+		ctx.response_body =
+		    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,"
+		    "\"message\":\"unauthorized: missing or invalid bearer token\"}}";
+		_audit.record (iso8601_now (), ctx.peer, "", "", "denied", "bad token");
+		return false;
+	}
+
+	ctx.authorized = true;
+	http_status    = 200;
+	return true;
 }
 
 MCPHttpServer::~MCPHttpServer ()
@@ -3049,6 +3166,20 @@ MCPHttpServer::start ()
 	_info.gid       = -1;
 	_info.uid       = -1;
 	_info.user      = this;
+
+	/* P0.1: bind only the configured interface (default loopback) instead
+	 * of every interface, and enable TLS when a cert/key pair is set. The
+	 * backing strings live in _config, which outlives the lws context. */
+	if (!_config.bind_address.empty () && _config.bind_address != "0.0.0.0") {
+		_info.iface = _config.bind_address.c_str ();
+	} else {
+		_info.iface = NULL; /* all interfaces (only reached when token-gated) */
+	}
+	if (!_config.tls_cert.empty () && !_config.tls_key.empty ()) {
+		_info.ssl_cert_filepath        = _config.tls_cert.c_str ();
+		_info.ssl_private_key_filepath = _config.tls_key.c_str ();
+		_info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+	}
 
 	_context = lws_create_context (&_info);
 	if (!_context) {
@@ -3190,7 +3321,21 @@ MCPHttpServer::handle_http_body_completion (struct lws* wsi, ClientContext& ctx)
 		return send_http_status (wsi, 400);
 	}
 
-	ctx.response_body = dispatch_jsonrpc (ctx.request_body);
+	/* P0.1: authenticate + rate-limit at the single, clean response site
+	 * (handle_http only tags the POST and streams the body in). On refusal
+	 * gate_request has already filled ctx.response_body with a JSON-RPC
+	 * error; flush it with the real HTTP status (401/403/429). */
+	unsigned int http_status = 200;
+	if (!gate_request (wsi, ctx, http_status)) {
+		ctx.have_response = true;
+		if (send_json_headers (wsi, http_status)) {
+			return 1;
+		}
+		lws_callback_on_writable (wsi);
+		return 0;
+	}
+
+	ctx.response_body = dispatch_jsonrpc (ctx.request_body, ctx);
 
 	if (ctx.response_body.empty ()) {
 		return send_http_status (wsi, 202);
@@ -3198,7 +3343,7 @@ MCPHttpServer::handle_http_body_completion (struct lws* wsi, ClientContext& ctx)
 
 	ctx.have_response = true;
 
-	if (send_json_headers (wsi)) {
+	if (send_json_headers (wsi, http_status)) {
 		return 1;
 	}
 
@@ -3224,7 +3369,7 @@ MCPHttpServer::send_http_status (struct lws* wsi, unsigned int status)
 }
 
 int
-MCPHttpServer::send_json_headers (struct lws* wsi)
+MCPHttpServer::send_json_headers (struct lws* wsi, unsigned int status)
 {
 	unsigned char  out_buf[1024];
 	unsigned char* start = out_buf;
@@ -3232,11 +3377,11 @@ MCPHttpServer::send_json_headers (struct lws* wsi)
 	unsigned char* end   = &out_buf[sizeof (out_buf) - 1];
 
 #if LWS_LIBRARY_VERSION_MAJOR >= 3
-	if (lws_add_http_common_headers (wsi, 200, "application/json", LWS_ILLEGAL_HTTP_CONTENT_LEN, &p, end) || lws_add_http_header_by_token (wsi, WSI_TOKEN_HTTP_CACHE_CONTROL, reinterpret_cast<const unsigned char*> ("no-store"), 8, &p, end) || lws_finalize_write_http_header (wsi, start, &p, end)) {
+	if (lws_add_http_common_headers (wsi, status, "application/json", LWS_ILLEGAL_HTTP_CONTENT_LEN, &p, end) || lws_add_http_header_by_token (wsi, WSI_TOKEN_HTTP_CACHE_CONTROL, reinterpret_cast<const unsigned char*> ("no-store"), 8, &p, end) || lws_finalize_write_http_header (wsi, start, &p, end)) {
 		return 1;
 	}
 #else
-	if (lws_add_http_header_status (wsi, 200, &p, end) || lws_add_http_header_by_token (wsi, WSI_TOKEN_HTTP_CONTENT_TYPE, reinterpret_cast<const unsigned char*> ("application/json"), 16, &p, end) || lws_add_http_header_by_token (wsi, WSI_TOKEN_CONNECTION, reinterpret_cast<const unsigned char*> ("close"), 5, &p, end) || lws_add_http_header_by_token (wsi, WSI_TOKEN_HTTP_CACHE_CONTROL, reinterpret_cast<const unsigned char*> ("no-store"), 8, &p, end) || lws_finalize_http_header (wsi, &p, end)) {
+	if (lws_add_http_header_status (wsi, status, &p, end) || lws_add_http_header_by_token (wsi, WSI_TOKEN_HTTP_CONTENT_TYPE, reinterpret_cast<const unsigned char*> ("application/json"), 16, &p, end) || lws_add_http_header_by_token (wsi, WSI_TOKEN_CONNECTION, reinterpret_cast<const unsigned char*> ("close"), 5, &p, end) || lws_add_http_header_by_token (wsi, WSI_TOKEN_HTTP_CACHE_CONTROL, reinterpret_cast<const unsigned char*> ("no-store"), 8, &p, end) || lws_finalize_http_header (wsi, &p, end)) {
 		return 1;
 	}
 
@@ -7987,7 +8132,7 @@ dispatch_midi_region_tool_call (ARDOUR::Session& session, const std::string& too
 }
 
 std::string
-MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
+MCPHttpServer::dispatch_jsonrpc (const std::string& payload, const ClientContext& ctx) const
 {
 	pt::ptree          root;
 	std::istringstream is (payload);
@@ -8023,11 +8168,28 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
 	}
 
 	if (method == "initialize") {
-		return jsonrpc_result (
-		    id,
-		    "{\"protocolVersion\":\"2025-03-26\","
-		    "\"capabilities\":{\"tools\":{\"listChanged\":false}},"
-		    "\"serverInfo\":{\"name\":\"ardour-mcp-http\",\"version\":\"0.1.0\"}}");
+		/* P0.1: advertise the hardened surface's capabilities, including
+		 * the experimental.ardour block that acceptance clients probe for
+		 * auth/tls/gate state (renderer/adm/iamf are later-phase flags). */
+		const bool        has_tls = !_config.tls_cert.empty () && !_config.tls_key.empty ();
+		const std::string result_json =
+		    std::string ("{")
+		    + "\"protocolVersion\":\"2025-06-18\","
+		    + "\"serverInfo\":{\"name\":\"ardour-mcp-http\",\"version\":\"1\"},"
+		    + "\"capabilities\":{"
+		    +   "\"tools\":{\"listChanged\":false},"
+		    +   "\"resources\":{\"subscribe\":true,\"listChanged\":true},"
+		    +   "\"prompts\":{\"listChanged\":false},"
+		    +   "\"experimental\":{\"ardour\":{"
+		    +     "\"auth\":"   + (_auth.enabled () ? "true" : "false") + ","
+		    +     "\"tls\":"    + (has_tls ? "true" : "false") + ","
+		    +     "\"gate\":\"" + (_config.gate_confirm ? "confirm" : "off") + "\","
+		    +     "\"renderer\":false,"
+		    +     "\"admExport\":false,"
+		    +     "\"iamfExport\":false"
+		    +   "}}"
+		    + "}}";
+		return jsonrpc_result (id, result_json);
 	}
 
 	if (method == "notifications/initialized" && !has_id) {
@@ -8059,47 +8221,100 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
 			}
 			text += " (session: " + _session.name () + ")";
 
+			/* hello_world is a side-effect-free connectivity handshake, so
+			 * it is served ungated; still audit it as an executed call. */
+			_audit.record (iso8601_now (), ctx.peer, "tools/call", tool_name, "ok", "");
 			return jsonrpc_result (
 			    id,
 			    std::string ("{\"content\":[{\"type\":\"text\",\"text\":\"") + json_escape (text) + "\"}]}");
 		}
 
+		/* P0.1: destructive-op gating. A mutating tool must carry
+		 * confirm:true (execute) or dry_run:true (preview) in its
+		 * arguments; otherwise return a structured "confirmation required"
+		 * result rather than mutating the session. */
+		if (_config.gate_confirm && mcp_tool_is_destructive (tool_name)) {
+			const bool confirm = root.get<bool> ("params.arguments.confirm", false);
+			const bool dry_run = root.get<bool> ("params.arguments.dry_run", false);
+			if (!confirm && !dry_run) {
+				_audit.record (iso8601_now (), ctx.peer, "tools/call", tool_name,
+				               "denied", "confirmation required");
+				const std::string result_json =
+				    "{\"content\":[{\"type\":\"text\",\"text\":"
+				    "\"This operation modifies the session and requires confirmation. "
+				    "Re-issue with \\\"confirm\\\": true, or \\\"dry_run\\\": true to preview.\"}],"
+				    "\"isError\":false,"
+				    "\"_meta\":{\"ardour/requiresConfirmation\":true,\"ardour/tool\":\"" + tool_name + "\"}}";
+				return jsonrpc_result (id, result_json);
+			}
+			if (dry_run) {
+				_audit.record (iso8601_now (), ctx.peer, "tools/call", tool_name, "dry-run", "");
+				const std::string result_json =
+				    "{\"content\":[{\"type\":\"text\",\"text\":\"dry-run: '" + tool_name +
+				    "' would execute but was not run.\"}],\"isError\":false,"
+				    "\"_meta\":{\"ardour/dryRun\":true,\"ardour/tool\":\"" + tool_name + "\"}}";
+				return jsonrpc_result (id, result_json);
+			}
+		}
+
+		/* Execute the tool via the existing dispatch chain, capturing the
+		 * response so every executed call can be audited on the way out. */
+		std::string response;
+		bool        handled = false;
+
 		std::string track_tool_response;
-		if (dispatch_track_tool_call (_session, tool_name, root, id, track_tool_response)) {
-			return track_tool_response;
+		if (!handled && dispatch_track_tool_call (_session, tool_name, root, id, track_tool_response)) {
+			response = track_tool_response;
+			handled  = true;
 		}
 
 		std::string session_tool_response;
-		if (dispatch_session_tool_call (_session, tool_name, root, id, session_tool_response)) {
-			return session_tool_response;
+		if (!handled && dispatch_session_tool_call (_session, tool_name, root, id, session_tool_response)) {
+			response = session_tool_response;
+			handled  = true;
 		}
 
 		std::string transport_tool_response;
-		if (dispatch_transport_tool_call (_session, tool_name, root, id, transport_tool_response)) {
-			return transport_tool_response;
+		if (!handled && dispatch_transport_tool_call (_session, tool_name, root, id, transport_tool_response)) {
+			response = transport_tool_response;
+			handled  = true;
 		}
 
 		std::string markers_tool_response;
-		if (dispatch_markers_tool_call (_session, tool_name, root, id, markers_tool_response)) {
-			return markers_tool_response;
+		if (!handled && dispatch_markers_tool_call (_session, tool_name, root, id, markers_tool_response)) {
+			response = markers_tool_response;
+			handled  = true;
 		}
 
 		std::string tracks_tool_response;
-		if (dispatch_tracks_tool_call (_session, tool_name, root, id, tracks_tool_response)) {
-			return tracks_tool_response;
+		if (!handled && dispatch_tracks_tool_call (_session, tool_name, root, id, tracks_tool_response)) {
+			response = tracks_tool_response;
+			handled  = true;
 		}
 
 		std::string plugin_tool_response;
-		if (dispatch_plugin_tool_call (_session, _event_loop, tool_name, root, id, plugin_tool_response)) {
-			return plugin_tool_response;
+		if (!handled && dispatch_plugin_tool_call (_session, _event_loop, tool_name, root, id, plugin_tool_response)) {
+			response = plugin_tool_response;
+			handled  = true;
 		}
 
 		std::string midi_region_tool_response;
-		if (dispatch_midi_region_tool_call (_session, tool_name, root, id, midi_region_tool_response)) {
-			return midi_region_tool_response;
+		if (!handled && dispatch_midi_region_tool_call (_session, tool_name, root, id, midi_region_tool_response)) {
+			response = midi_region_tool_response;
+			handled  = true;
 		}
 
-		return jsonrpc_error (id, -32602, "Unknown tool name");
+		if (!handled) {
+			_audit.record (iso8601_now (), ctx.peer, "tools/call", tool_name, "error", "unknown tool");
+			return jsonrpc_error (id, -32602, "Unknown tool name");
+		}
+
+		/* A jsonrpc_error response embeds "error":{"code":; a successful
+		 * tool result never does. Best-effort outcome for the audit line. */
+		const bool is_error = response.find ("\"error\":{\"code\":") != std::string::npos;
+		_audit.record (iso8601_now (), ctx.peer, "tools/call", tool_name,
+		               is_error ? "error" : "ok", "");
+		return response;
 	}
 
 	return jsonrpc_error (id, -32601, "Method not found");
