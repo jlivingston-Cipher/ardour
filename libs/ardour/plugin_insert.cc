@@ -2012,8 +2012,20 @@ PluginInsert::reset_map (bool emit)
 bool
 PluginInsert::reset_sidechain_map ()
 {
-	/* intended to be called from Route::add_remove_sidechain after
-	 * adding a SC. This connects the SC ports like reset_map() above.
+	/* intended to be called from Route::add_remove_sidechain (and the P0.2
+	 * Route::add_aux_input_bus) after adding an optional input bus. This
+	 * connects the plugin's sidechain/aux sinks to the plugin-insert's
+	 * optional-input-bus ports like reset_map() above.
+	 *
+	 * P0.2: the plugin-insert lays its input ports out contiguously as
+	 *   [ main inputs | aux bus 0 | aux bus 1 | ... ]
+	 * (configure_io() appends bus 0, then each _aux_in_extra[i] in order).
+	 * Each optional input bus therefore owns its OWN contiguous block, and
+	 * every aux-flagged plugin sink must land in the block of the bus it
+	 * belongs to. Round-robining across the *combined* aux range (the pre-P0.2
+	 * behaviour) silently mis-routes as soon as there is more than one bus.
+	 * With a single bus this reduces exactly to that legacy round-robin, so
+	 * the universal single-sidechain case is byte-identical.
 	 */
 
 	if (!has_sidechain () || sidechain_input_pins ().n_total () == 0) {
@@ -2023,25 +2035,62 @@ PluginInsert::reset_sidechain_map ()
 		return false;
 	}
 
+	const uint32_t n_busses = n_aux_in_busses (); // >= 1 here (has_sidechain())
+
 	const PinMappings old_in (_in_map);
 	for (DataType::iterator t = DataType::begin(); t != DataType::end(); ++t) {
-		uint32_t sc = 0; // side-chain round-robin (all instances)
+
+		/* Pre-compute the start offset and width of every optional input bus
+		 * in the plugin-insert's contiguous aux port block. bus 0 begins right
+		 * after the main inputs (_configured_in); each subsequent bus begins
+		 * after the previous one. */
+		std::vector<uint32_t> bus_start (n_busses, 0);
+		std::vector<uint32_t> bus_len   (n_busses, 0);
+		{
+			uint32_t off = _configured_in.get (*t);
+			for (uint32_t b = 0; b < n_busses; ++b) {
+				std::shared_ptr<SideChain> scb = aux_in (b);
+				const uint32_t w = scb ? scb->input ()->n_ports ().get (*t) : 0;
+				bus_start[b] = off;
+				bus_len[b]   = w;
+				off += w;
+			}
+		}
+
+		/* Per-bus round-robin counters, shared across plugin instances (this
+		 * mirrors the pre-P0.2 "all instances" round-robin). `seen` maps the
+		 * plugin's own optional-bus numbering (IOPortDescription::bus_number,
+		 * ascending, main bus first) onto our aux-bus index in order of first
+		 * appearance. */
+		std::vector<uint32_t> rr (n_busses, 0);
+		std::vector<uint32_t> seen;
+
 		uint32_t pc = 0;
 		for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i, ++pc) {
 			const uint32_t nis = natural_input_streams ().get(*t);
 
-			/* SC inputs are last in the plugin-insert.. */
-			const uint32_t sc_start = _configured_in.get (*t);
-			const uint32_t sc_len = _configured_internal.get (*t) - sc_start;
-
 			for (uint32_t in = 0; in < nis; ++in) {
-				const Plugin::IOPortDescription& iod (_plugins[pc]->describe_io_port (*t, true, in));
-				if (iod.is_sidechain) {
-					/* connect sidechain sinks to sidechain inputs in round-robin fashion */
-					if (sc_len > 0) {// side-chain may be hidden
-						_in_map[pc].set (*t, in, sc_start + sc);
-						sc = (sc + 1) % sc_len;
-					}
+				const Plugin::IOPortDescription iod (_plugins[pc]->describe_io_port (*t, true, in));
+				if (!iod.is_sidechain) {
+					continue;
+				}
+				/* find (or assign) this plugin bus's aux index */
+				uint32_t k = seen.size ();
+				for (uint32_t s = 0; s < seen.size (); ++s) {
+					if (seen[s] == iod.bus_number) { k = s; break; }
+				}
+				if (k == seen.size ()) {
+					seen.push_back (iod.bus_number);
+				}
+				/* Any plugin aux bus beyond what the user has actually wired
+				 * folds into the highest wired bus. For the common single-bus
+				 * case this is exactly the legacy round-robin. */
+				if (k >= n_busses) {
+					k = n_busses - 1;
+				}
+				if (bus_len[k] > 0) { // side-chain may be hidden
+					_in_map[pc].set (*t, in, bus_start[k] + (rr[k] % bus_len[k]));
+					rr[k] = (rr[k] + 1) % bus_len[k];
 				}
 			}
 		}

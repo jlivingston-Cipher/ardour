@@ -159,6 +159,17 @@ public:
 	virtual IOPortDescription         describe_io_port (DataType dt, bool input, uint32_t id) const;
 	virtual PluginOutputConfiguration possible_output () const;
 
+	/* P0.2: OPTIONAL (aux/sidechain) bus introspection. The main bus is NOT
+	 * counted here; these report how many additional optional input/output
+	 * busses the plugin advertises and each one's native channel count, so the
+	 * pin-mapping GUI can offer to wire them per bus (e.g. an ambisonic decoder
+	 * bus alongside a stereo sidechain). Plugins without optional-bus
+	 * introspection (the default) report none. */
+	virtual uint32_t n_optional_input_busses () const { return 0; }
+	virtual uint32_t n_optional_output_busses () const { return 0; }
+	virtual uint32_t optional_input_bus_channels (uint32_t /*nth*/) const { return 0; }
+	virtual uint32_t optional_output_bus_channels (uint32_t /*nth*/) const { return 0; }
+
 	virtual void set_automation_control (uint32_t /*port_index*/, std::shared_ptr<ARDOUR::AutomationControl>) {}
 
 	virtual std::shared_ptr<ScalePoints> get_scale_points (uint32_t /*port_index*/) const

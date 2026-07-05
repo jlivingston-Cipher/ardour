@@ -74,6 +74,8 @@ PluginPinWidget::PluginPinWidget (std::shared_ptr<ARDOUR::PluginInsert> pi)
 	, _del_output_midi (_("-"))
 	, _add_sc_audio (_("Audio"))
 	, _add_sc_midi (_("MIDI"))
+	, _add_aux_bus (_("Add Aux Bus"))
+	, _del_aux_bus (_("Remove Aux Bus"))
 	, _pi (pi)
 	, _pin_box_size (10)
 	, _width (0)
@@ -87,7 +89,6 @@ PluginPinWidget::PluginPinWidget (std::shared_ptr<ARDOUR::PluginInsert> pi)
 	, _n_sidechains (0)
 	, _position_valid (false)
 	, _ignore_updates (false)
-	, _sidechain_selector (0)
 	, _dragging (false)
 {
 	assert (pi->owner ()); // Route
@@ -222,6 +223,20 @@ PluginPinWidget::PluginPinWidget (std::shared_ptr<ARDOUR::PluginInsert> pi)
 
 	tr->pack_start (*f, false, false);
 
+	/* P0.2: create/remove additional optional input busses (index >= 1). Shown
+	 * for plugins that advertise more than one optional input bus (e.g. an
+	 * ambisonic decoder bus alongside a stereo sidechain). */
+	box = manage (new VBox ());
+	box->set_border_width (2);
+	box->set_spacing (2);
+	box->pack_start (_add_aux_bus, false, false);
+	box->pack_start (_del_aux_bus, false, false);
+	f = manage (new Frame ());
+	f->set_label (_("Aux Input Busses"));
+	f->add (*box);
+
+	tr->pack_start (*f, false, false);
+
 	/* global packing */
 	HBox* hbox = manage (new HBox ());
 	hbox->set_spacing (4);
@@ -259,8 +274,11 @@ PluginPinWidget::PluginPinWidget (std::shared_ptr<ARDOUR::PluginInsert> pi)
 	_add_output_midi.signal_clicked.connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::add_remove_port_clicked), true, DataType::MIDI));
 	_del_output_midi.signal_clicked.connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::add_remove_port_clicked), false, DataType::MIDI));
 
-	_add_sc_audio.signal_clicked.connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::add_sidechain_port), DataType::AUDIO));
-	_add_sc_midi.signal_clicked.connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::add_sidechain_port), DataType::MIDI));
+	_add_sc_audio.signal_clicked.connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::add_sidechain_port), DataType::AUDIO, 0));
+	_add_sc_midi.signal_clicked.connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::add_sidechain_port), DataType::MIDI, 0));
+
+	_add_aux_bus.signal_clicked.connect (sigc::mem_fun (*this, &PluginPinWidget::add_aux_bus_clicked));
+	_del_aux_bus.signal_clicked.connect (sigc::mem_fun (*this, &PluginPinWidget::remove_aux_bus_clicked));
 
 	_route ()->PropertyChanged.connect (_plugin_connections, invalidator (*this), std::bind (&PluginPinWidget::property_changed, this, _1), gui_context ());
 	_pi->PropertyChanged.connect (_plugin_connections, invalidator (*this), std::bind (&PluginPinWidget::property_changed, this, _1), gui_context ());
@@ -275,7 +293,20 @@ PluginPinWidget::PluginPinWidget (std::shared_ptr<ARDOUR::PluginInsert> pi)
 
 PluginPinWidget::~PluginPinWidget ()
 {
-	delete _sidechain_selector;
+	drop_sidechain_selectors ();
+}
+
+void
+PluginPinWidget::drop_sidechain_selectors (uint32_t keep_from)
+{
+	/* P0.2: delete per-bus routing-grid windows for busses >= keep_from. */
+	for (uint32_t b = keep_from; b < _sidechain_selectors.size (); ++b) {
+		delete _sidechain_selectors[b];
+		_sidechain_selectors[b] = 0;
+	}
+	if (keep_from < _sidechain_selectors.size ()) {
+		_sidechain_selectors.resize (keep_from);
+	}
 }
 
 void
@@ -345,6 +376,16 @@ PluginPinWidget::plugin_reconfigured ()
 	_add_sc_audio.set_sensitive (_pi->has_sidechain ());
 	_add_sc_midi.set_sensitive (_pi->has_sidechain ());
 
+	/* P0.2: offer "add aux bus" only when the plugin advertises more optional
+	 * input busses than are currently wired; "remove aux bus" when at least one
+	 * bus beyond bus 0 exists. */
+	{
+		const uint32_t wired    = _pi->n_aux_in_busses ();
+		const uint32_t advertised = _pi->plugin () ? _pi->plugin ()->n_optional_input_busses () : 0;
+		_add_aux_bus.set_sensitive (_pi->has_sidechain () && advertised > wired);
+		_del_aux_bus.set_sensitive (wired >= 2);
+	}
+
 	if (_pi->custom_cfg ()) {
 		_set_config.set_active (true);
 		_add_plugin.set_sensitive (true);
@@ -375,9 +416,11 @@ PluginPinWidget::plugin_reconfigured ()
 		refill_output_presets ();
 	}
 
-	if (!_pi->has_sidechain () && _sidechain_selector) {
-		delete _sidechain_selector;
-		_sidechain_selector = 0;
+	if (!_pi->has_sidechain ()) {
+		drop_sidechain_selectors ();
+	} else {
+		/* drop routing-grid windows for busses that no longer exist */
+		drop_sidechain_selectors (_pi->n_aux_in_busses ());
 	}
 
 	refill_sidechain_table ();
@@ -473,22 +516,42 @@ PluginPinWidget::refill_sidechain_table ()
 		delete *i;
 	}
 	_controls.clear ();
-	if (!_pi->has_sidechain () && _sidechain_selector) {
-		return;
-	}
-	std::shared_ptr<IO> io = _pi->sidechain_input ();
-	if (!io) {
+	if (!_pi->has_sidechain ()) {
 		return;
 	}
 
+	/* P0.2: render every optional input bus. Bus 0 is the classic sidechain;
+	 * busses >= 1 are the extra optional-input busses (add_aux_input). Each bus
+	 * gets its own group of port rows so it can be wired independently. When
+	 * only bus 0 exists the layout is identical to the pre-P0.2 single-sidechain
+	 * table (no header row). */
+	const uint32_t n_busses = _pi->n_aux_in_busses ();
 	uint32_t r = 0;
-	std::shared_ptr<PortSet> p (io->ports ());
-	bool can_remove = p->num_ports () > 1;
-	for (PortSet::iterator i = p->begin (DataType::MIDI); i != p->end (DataType::MIDI); ++i) {
-		r += add_port_to_table (*i, r, can_remove);
-	}
-	for (PortSet::iterator i = p->begin (DataType::AUDIO); i != p->end (DataType::AUDIO); ++i) {
-		r += add_port_to_table (*i, r, can_remove);
+	for (uint32_t bus = 0; bus < n_busses; ++bus) {
+		std::shared_ptr<IO> io = _pi->aux_in (bus) ? _pi->aux_in (bus)->input () : std::shared_ptr<IO> ();
+		if (!io) {
+			continue;
+		}
+
+		if (n_busses > 1) {
+			/* bus header label spanning both columns */
+			std::string hdr = (bus == 0) ? std::string (_("Sidechain"))
+			                             : string_compose (_("Aux Bus %1"), bus);
+			Gtk::Label* lbl = manage (new Gtk::Label ());
+			lbl->set_markup (string_compose ("<b>%1</b>", hdr));
+			lbl->set_alignment (0, 0.5);
+			_sidechain_tbl->attach (*lbl, 0, 2, r, r + 1, EXPAND|FILL, SHRINK);
+			++r;
+		}
+
+		std::shared_ptr<PortSet> p (io->ports ());
+		bool can_remove = p->num_ports () > 1;
+		for (PortSet::iterator i = p->begin (DataType::MIDI); i != p->end (DataType::MIDI); ++i) {
+			r += add_port_to_table (*i, r, can_remove, bus);
+		}
+		for (PortSet::iterator i = p->begin (DataType::AUDIO); i != p->end (DataType::AUDIO); ++i) {
+			r += add_port_to_table (*i, r, can_remove, bus);
+		}
 	}
 	_sidechain_tbl->show_all ();
 }
@@ -578,7 +641,7 @@ PluginPinWidget::port_label (const std::string& portname, bool strip)
 }
 
 uint32_t
-PluginPinWidget::add_port_to_table (std::shared_ptr<Port> p, uint32_t r, bool can_remove)
+PluginPinWidget::add_port_to_table (std::shared_ptr<Port> p, uint32_t r, bool can_remove, uint32_t bus)
 {
 	std::string lbl;
 	std::string tip = Gtkmm2ext::markup_escape_text (p->name ());
@@ -620,13 +683,13 @@ PluginPinWidget::add_port_to_table (std::shared_ptr<Port> p, uint32_t r, bool ca
 	ArdourWidgets::set_tooltip (*pb, tip);
 	_sidechain_tbl->attach (*pb, 0, 1, r, r +1 , EXPAND|FILL, SHRINK);
 
-	pb->signal_button_press_event ().connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::sc_input_press), std::weak_ptr<Port> (p)), false);
+	pb->signal_button_press_event ().connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::sc_input_press), std::weak_ptr<Port> (p), bus), false);
 	pb->signal_button_release_event ().connect (sigc::mem_fun (*this, &PluginPinWidget::sc_input_release), false);
 
 	pb = manage (new ArdourButton ("-"));
 	_sidechain_tbl->attach (*pb, 1, 2, r, r + 1, FILL, SHRINK);
 	if (can_remove) {
-		pb->signal_clicked.connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::remove_port), std::weak_ptr<Port> (p)));
+		pb->signal_clicked.connect (sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::remove_port), std::weak_ptr<Port> (p), bus));
 	} else {
 		pb->set_sensitive (false);
 	}
@@ -1624,18 +1687,52 @@ PluginPinWidget::toggle_sidechain ()
 }
 
 void
-PluginPinWidget::connect_sidechain ()
+PluginPinWidget::add_aux_bus_clicked ()
+{
+	/* P0.2: append an additional optional input bus. Its width defaults to the
+	 * plugin's native width for that bus when known, else a single audio port
+	 * (add_aux_input_bus falls back to 1 audio port for 0/0). */
+	uint32_t n_audio = 0;
+	uint32_t n_midi  = 0;
+	std::shared_ptr<Plugin> plugin = _pi->plugin ();
+	if (plugin) {
+		const uint32_t nth = _pi->n_aux_in_busses (); // next optional bus index
+		n_audio = plugin->optional_input_bus_channels (nth);
+	}
+	if (!_route ()->add_aux_input_bus (_pi, n_audio, n_midi)) {
+		error_message_dialog (_("Failed to add aux input bus."));
+	}
+}
+
+void
+PluginPinWidget::remove_aux_bus_clicked ()
+{
+	if (!_route ()->remove_aux_input_bus (_pi)) {
+		error_message_dialog (_("Failed to remove aux input bus."));
+	}
+}
+
+void
+PluginPinWidget::connect_sidechain (uint32_t bus)
 {
 	assert (_session);
 
-	if (_sidechain_selector == 0) {
-		_sidechain_selector = new IOSelectorWindow (_session, _pi->sidechain_input ());
+	std::shared_ptr<SideChain> scb = _pi->aux_in (bus);
+	if (!scb) {
+		return;
 	}
 
-	if (_sidechain_selector->get_visible ()) {
-		_sidechain_selector->get_toplevel ()->get_window ()->raise ();
+	if (_sidechain_selectors.size () <= bus) {
+		_sidechain_selectors.resize (bus + 1, 0);
+	}
+	if (_sidechain_selectors[bus] == 0) {
+		_sidechain_selectors[bus] = new IOSelectorWindow (_session, scb->input ());
+	}
+
+	if (_sidechain_selectors[bus]->get_visible ()) {
+		_sidechain_selectors[bus]->get_toplevel ()->get_window ()->raise ();
 	} else {
-		_sidechain_selector->present ();
+		_sidechain_selectors[bus]->present ();
 	}
 }
 
@@ -1747,7 +1844,7 @@ PluginPinWidget::add_remove_inpin_clicked (bool add, ARDOUR::DataType dt)
 }
 
 void
-PluginPinWidget::add_sidechain_port (DataType dt)
+PluginPinWidget::add_sidechain_port (DataType dt, uint32_t bus)
 {
 	assert (_session);
 	if (_session->actively_recording ()) {
@@ -1755,7 +1852,11 @@ PluginPinWidget::add_sidechain_port (DataType dt)
 		return;
 	}
 
-	std::shared_ptr<IO> io = _pi->sidechain_input ();
+	std::shared_ptr<SideChain> scb = _pi->aux_in (bus);
+	if (!scb) {
+		return;
+	}
+	std::shared_ptr<IO> io = scb->input ();
 	if (!io) {
 		return;
 	}
@@ -1766,7 +1867,7 @@ PluginPinWidget::add_sidechain_port (DataType dt)
 }
 
 void
-PluginPinWidget::remove_port (std::weak_ptr<ARDOUR::Port> wp)
+PluginPinWidget::remove_port (std::weak_ptr<ARDOUR::Port> wp, uint32_t bus)
 {
 	assert (_session);
 	if (_session->actively_recording ()) {
@@ -1774,7 +1875,8 @@ PluginPinWidget::remove_port (std::weak_ptr<ARDOUR::Port> wp)
 		return;
 	}
 	std::shared_ptr<ARDOUR::Port> p = wp.lock ();
-	std::shared_ptr<IO> io = _pi->sidechain_input ();
+	std::shared_ptr<SideChain> scb = _pi->aux_in (bus);
+	std::shared_ptr<IO> io = scb ? scb->input () : std::shared_ptr<IO> ();
 	if (!io || !p) {
 		return;
 	}
@@ -1884,7 +1986,7 @@ PluginPinWidget::sc_input_release (GdkEventButton *ev)
 }
 
 bool
-PluginPinWidget::sc_input_press (GdkEventButton *ev, std::weak_ptr<ARDOUR::Port> wp)
+PluginPinWidget::sc_input_press (GdkEventButton *ev, std::weak_ptr<ARDOUR::Port> wp, uint32_t bus)
 {
 	using namespace Menu_Helpers;
 	assert (_session);
@@ -1923,7 +2025,7 @@ PluginPinWidget::sc_input_press (GdkEventButton *ev, std::weak_ptr<ARDOUR::Port>
 			RouteList copy = _session->get_routelist ();
 			copy.sort (Stripable::Sorter (true));
 			for (ARDOUR::RouteList::const_iterator i = copy.begin (); i != copy.end (); ++i) {
-				added += maybe_add_route_to_input_menu (*i, p->type (), wp);
+				added += maybe_add_route_to_input_menu (*i, p->type (), wp, bus);
 			}
 		}
 #if 0
@@ -1935,17 +2037,19 @@ PluginPinWidget::sc_input_press (GdkEventButton *ev, std::weak_ptr<ARDOUR::Port>
 		if (added > 0) {
 			citems.push_back (SeparatorElem ());
 		}
-		citems.push_back (MenuElem (_("Routing Grid"), sigc::mem_fun (*this, &PluginPinWidget::connect_sidechain)));
+		citems.push_back (MenuElem (_("Routing Grid"), sigc::bind (sigc::mem_fun (*this, &PluginPinWidget::connect_sidechain), bus)));
 		input_menu.popup (1, ev->time);
 	}
 	return false;
 }
 
 uint32_t
-PluginPinWidget::maybe_add_route_to_input_menu (std::shared_ptr<Route> r, DataType dt, std::weak_ptr<Port> wp)
+PluginPinWidget::maybe_add_route_to_input_menu (std::shared_ptr<Route> r, DataType dt, std::weak_ptr<Port> wp, uint32_t bus)
 {
 	uint32_t added = 0;
 	using namespace Menu_Helpers;
+	std::shared_ptr<SideChain> scb = _pi->aux_in (bus);
+	std::shared_ptr<IO> bus_io = scb ? scb->input () : _pi->sidechain_input ();
 	if (r->output () == _route ()->output ()) {
 		return added;
 	}
@@ -1968,7 +2072,7 @@ PluginPinWidget::maybe_add_route_to_input_menu (std::shared_ptr<Route> r, DataTy
 			++nth;
 			continue;
 		}
-		if (send->output ()->connected_to (_pi->sidechain_input ())) {
+		if (send->output ()->connected_to (bus_io)) {
 			// only if (send->remove_on_disconnect ()) ??
 			already_present = true;
 			break;
@@ -1990,23 +2094,30 @@ PluginPinWidget::port_connected_or_disconnected (std::weak_ptr<ARDOUR::Port> w0,
 	std::shared_ptr<Port> p0 = w0.lock ();
 	std::shared_ptr<Port> p1 = w1.lock ();
 
-	std::shared_ptr<IO> io = _pi->sidechain_input ();
-	if (!io) { return; }
-
-	if (p0 && io->has_port (p0)) {
-		queue_idle_update ();
-	}
-	else if (p1 && io->has_port (p1)) {
-		queue_idle_update ();
+	/* P0.2: a connection change on ANY optional input bus should refresh. */
+	const uint32_t n_busses = _pi->n_aux_in_busses ();
+	for (uint32_t bus = 0; bus < n_busses; ++bus) {
+		std::shared_ptr<SideChain> scb = _pi->aux_in (bus);
+		std::shared_ptr<IO> io = scb ? scb->input () : std::shared_ptr<IO> ();
+		if (!io) { continue; }
+		if ((p0 && io->has_port (p0)) || (p1 && io->has_port (p1))) {
+			queue_idle_update ();
+			return;
+		}
 	}
 }
 
 void
 PluginPinWidget::port_pretty_name_changed (std::string pn)
 {
-	std::shared_ptr<IO> io = _pi->sidechain_input ();
-	if (io && io->connected_to (pn)) {
-		queue_idle_update ();
+	const uint32_t n_busses = _pi->n_aux_in_busses ();
+	for (uint32_t bus = 0; bus < n_busses; ++bus) {
+		std::shared_ptr<SideChain> scb = _pi->aux_in (bus);
+		std::shared_ptr<IO> io = scb ? scb->input () : std::shared_ptr<IO> ();
+		if (io && io->connected_to (pn)) {
+			queue_idle_update ();
+			return;
+		}
 	}
 }
 

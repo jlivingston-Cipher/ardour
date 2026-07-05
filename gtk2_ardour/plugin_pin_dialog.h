@@ -121,6 +121,8 @@ private:
 	ArdourWidgets::ArdourButton _del_output_midi;
 	ArdourWidgets::ArdourButton _add_sc_audio;
 	ArdourWidgets::ArdourButton _add_sc_midi;
+	ArdourWidgets::ArdourButton _add_aux_bus;
+	ArdourWidgets::ArdourButton _del_aux_bus;
 
 	ArdourWidgets::ArdourDropdown _out_presets;
 
@@ -162,11 +164,13 @@ private:
 	void clear_mapping (ClearMode);
 	void reset_configuration ();
 	void toggle_sidechain ();
-	void connect_sidechain ();
+	void connect_sidechain (uint32_t bus = 0); // P0.2: bus 0 == classic sidechain
 	void add_remove_plugin_clicked (bool);
 	void add_remove_port_clicked (bool, ARDOUR::DataType);
 	void add_remove_inpin_clicked (bool, ARDOUR::DataType);
-	void add_sidechain_port (ARDOUR::DataType);
+	void add_sidechain_port (ARDOUR::DataType, uint32_t bus = 0);
+	void add_aux_bus_clicked ();    // P0.2: append an optional input bus (index >= 1)
+	void remove_aux_bus_clicked (); // P0.2: remove the highest optional input bus
 	void select_output_preset (uint32_t n_audio);
 	void handle_input_action (const CtrlElem &, const CtrlElem &);
 	void handle_output_action (const CtrlElem &, const CtrlElem &);
@@ -174,17 +178,17 @@ private:
 	bool handle_disconnect (const CtrlElem &, bool no_signal = false);
 	void disconnect_other_outputs (uint32_t skip_pc, ARDOUR::DataType dt, uint32_t id);
 	void disconnect_other_thru (ARDOUR::DataType dt, uint32_t id);
-	void remove_port (std::weak_ptr<ARDOUR::Port>);
+	void remove_port (std::weak_ptr<ARDOUR::Port>, uint32_t bus = 0);
 	void disconnect_port (std::weak_ptr<ARDOUR::Port>);
 	void connect_port (std::weak_ptr<ARDOUR::Port>, std::weak_ptr<ARDOUR::Port>);
 	void add_send_from (std::weak_ptr<ARDOUR::Port>, std::weak_ptr<ARDOUR::Route>);
-	uint32_t add_port_to_table (std::shared_ptr<ARDOUR::Port>, uint32_t, bool);
-	uint32_t maybe_add_route_to_input_menu (std::shared_ptr<ARDOUR::Route>, ARDOUR::DataType, std::weak_ptr<ARDOUR::Port>);
+	uint32_t add_port_to_table (std::shared_ptr<ARDOUR::Port>, uint32_t, bool, uint32_t bus = 0);
+	uint32_t maybe_add_route_to_input_menu (std::shared_ptr<ARDOUR::Route>, ARDOUR::DataType, std::weak_ptr<ARDOUR::Port>, uint32_t bus = 0);
 	void port_connected_or_disconnected (std::weak_ptr<ARDOUR::Port>, std::weak_ptr<ARDOUR::Port>);
 	void port_pretty_name_changed (std::string);
 	void property_changed (PBD::PropertyChange const&);
 
-	bool sc_input_press (GdkEventButton *, std::weak_ptr<ARDOUR::Port>);
+	bool sc_input_press (GdkEventButton *, std::weak_ptr<ARDOUR::Port>, uint32_t bus = 0);
 	bool sc_input_release (GdkEventButton *);
 
 	PBD::ScopedConnectionList _plugin_connections;
@@ -211,7 +215,9 @@ private:
 	bool _position_valid;
 	bool _ignore_updates;
 	ARDOUR::Route* _route () { return static_cast<ARDOUR::Route*> (_pi->owner ()); }
-	IOSelectorWindow *_sidechain_selector;
+	/* P0.2: one routing-grid window per optional input bus (index == bus). */
+	std::vector<IOSelectorWindow*> _sidechain_selectors;
+	void drop_sidechain_selectors (uint32_t keep_from = 0); // delete selectors for busses >= keep_from
 
 	bool   _dragging;
 	double _drag_x, _drag_y;

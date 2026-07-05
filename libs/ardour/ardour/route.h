@@ -360,6 +360,15 @@ public:
 	 */
 	bool customize_plugin_insert (std::shared_ptr<Processor> proc, uint32_t count, ChanCount outs, ChanCount sinks);
 	bool add_remove_sidechain (std::shared_ptr<Processor> proc, bool);
+	/* P0.2: create/remove an ADDITIONAL optional input bus (bus index >= 1) on a
+	 * plugin insert. Bus 0 is the classic sidechain (add_remove_sidechain); these
+	 * append/remove the highest optional input bus so a plugin advertising more
+	 * than one optional input bus (e.g. an ambisonic decoder + a sidechain) can be
+	 * wired per bus from the GUI. Requires bus 0 to already exist.
+	 * @returns true on success
+	 */
+	bool add_aux_input_bus (std::shared_ptr<Processor> proc, uint32_t n_audio = 1, uint32_t n_midi = 0);
+	bool remove_aux_input_bus (std::shared_ptr<Processor> proc);
 	bool plugin_preset_output (std::shared_ptr<Processor> proc, ChanCount outs);
 
 	/* enable sidechain input for a given processor

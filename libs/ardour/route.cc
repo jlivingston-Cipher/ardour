@@ -2452,6 +2452,137 @@ Route::add_remove_sidechain (std::shared_ptr<Processor> proc, bool add)
 }
 
 bool
+Route::add_aux_input_bus (std::shared_ptr<Processor> proc, uint32_t n_audio, uint32_t n_midi)
+{
+	/* P0.2: append an optional input bus (index >= 1). This mirrors the add
+	 * path of add_remove_sidechain() but for the N-bus model: it creates the
+	 * next SideChain via PluginInsert::add_aux_input(), reconfigures the route's
+	 * processors, and wires the new bus's IO-changed signal exactly like bus 0. */
+	if (_session.actively_recording () || _in_sidechain_setup) {
+		return false;
+	}
+
+	std::shared_ptr<PluginInsert> pi;
+	if ((pi = std::dynamic_pointer_cast<PluginInsert>(proc)) == 0) {
+		return false;
+	}
+
+	/* bus 0 (the classic sidechain) must exist first; extra busses append. */
+	if (!pi->has_sidechain ()) {
+		return false;
+	}
+
+	{
+		PBD::RWLock::ReaderLock lm (_processor_lock);
+		ProcessorList::iterator i = find (_processors.begin(), _processors.end(), proc);
+		if (i == _processors.end ()) {
+			return false;
+		}
+	}
+
+	if (n_audio == 0 && n_midi == 0) {
+		n_audio = 1;
+	}
+
+	const uint32_t new_bus = pi->n_aux_in_busses (); // append at the next index
+
+	{
+		PBD::Unwinder<bool> uw (_in_sidechain_setup, true);
+
+		if (!pi->add_aux_input (new_bus, n_audio, n_midi)) {
+			return false;
+		}
+
+		PBD::Mutex::Lock lx (AudioEngine::instance()->process_lock ()); // take before Writerlock to avoid deadlock
+		PBD::RWLock::WriterLock lm (_processor_lock);
+
+		list<pair<ChanCount, ChanCount> > c = try_configure_processors_unlocked (n_inputs (), 0);
+
+		if (c.empty()) {
+			lm.release ();
+			lx.release ();
+			pi->del_aux_input (new_bus);
+			return false;
+		}
+
+		configure_processors_unlocked (0, &lm);
+	}
+
+	std::shared_ptr<SideChain> aux = pi->aux_in (new_bus);
+	if (aux) {
+		pi->reset_sidechain_map ();
+		aux->input ()->changed.connect_same_thread (*pi, std::bind (&Route::sidechain_change_handler, this, _1));
+	}
+
+	processors_changed (RouteProcessorChange ()); /* EMIT SIGNAL */
+	_session.set_dirty ();
+	return true;
+}
+
+bool
+Route::remove_aux_input_bus (std::shared_ptr<Processor> proc)
+{
+	/* P0.2: remove the highest optional input bus (index >= 1). del_aux_input()
+	 * only removes the top bus, keeping the XML indices dense; bus 0 is removed
+	 * via remove_sidechain(). */
+	if (_session.actively_recording () || _in_sidechain_setup) {
+		return false;
+	}
+
+	std::shared_ptr<PluginInsert> pi;
+	if ((pi = std::dynamic_pointer_cast<PluginInsert>(proc)) == 0) {
+		return false;
+	}
+
+	/* need at least one bus beyond bus 0 to remove */
+	if (pi->n_aux_in_busses () < 2) {
+		return false;
+	}
+
+	{
+		PBD::RWLock::ReaderLock lm (_processor_lock);
+		ProcessorList::iterator i = find (_processors.begin(), _processors.end(), proc);
+		if (i == _processors.end ()) {
+			return false;
+		}
+	}
+
+	const uint32_t top_bus = pi->n_aux_in_busses () - 1;
+
+	{
+		PBD::Unwinder<bool> uw (_in_sidechain_setup, true);
+
+		if (!pi->del_aux_input (top_bus)) {
+			return false;
+		}
+
+		PBD::Mutex::Lock lx (AudioEngine::instance()->process_lock ());
+		PBD::RWLock::WriterLock lm (_processor_lock);
+
+		list<pair<ChanCount, ChanCount> > c = try_configure_processors_unlocked (n_inputs (), 0);
+
+		if (c.empty()) {
+			lm.release ();
+			lx.release ();
+			/* re-add with a default width; the removed bus's state is not
+			 * restored (matches add_remove_sidechain's del failure path). */
+			pi->add_aux_input (top_bus);
+			return false;
+		}
+
+		configure_processors_unlocked (0, &lm);
+	}
+
+	if (pi->has_sidechain ()) {
+		pi->reset_sidechain_map ();
+	}
+
+	processors_changed (RouteProcessorChange ()); /* EMIT SIGNAL */
+	_session.set_dirty ();
+	return true;
+}
+
+bool
 Route::plugin_preset_output (std::shared_ptr<Processor> proc, ChanCount outs)
 {
 	if (_session.actively_recording ()) {

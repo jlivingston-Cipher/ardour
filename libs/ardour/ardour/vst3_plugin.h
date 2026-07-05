@@ -459,6 +459,24 @@ public:
 
 	PluginOutputConfiguration   possible_output () const;
 
+	/* P0.2: forward optional-bus introspection to the VST3PI (kAux busses). */
+	uint32_t n_optional_input_busses () const {
+		int32_t n = _plug->n_aux_busses_in ();
+		return n < 0 ? 0 : (uint32_t) n;
+	}
+	uint32_t n_optional_output_busses () const {
+		int32_t n = _plug->n_aux_busses_out ();
+		return n < 0 ? 0 : (uint32_t) n;
+	}
+	uint32_t optional_input_bus_channels (uint32_t nth) const {
+		int32_t n = _plug->aux_bus_channels_in ((int32_t) nth);
+		return n < 0 ? 0 : (uint32_t) n;
+	}
+	uint32_t optional_output_bus_channels (uint32_t nth) const {
+		int32_t n = _plug->aux_bus_channels_out ((int32_t) nth);
+		return n < 0 ? 0 : (uint32_t) n;
+	}
+
 	void request_bus_layout (ChanCount const& /*in*/, ChanCount const& /*aux_in*/, ChanCount const& /*out*/);
 	void request_bus_layout (ChanCount const& in, std::vector<ChanCount> const& aux_in,
 	                         ChanCount const& out, std::vector<ChanCount> const& aux_out); /* P0.2 per-bus */
