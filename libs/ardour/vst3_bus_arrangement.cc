@@ -47,6 +47,36 @@ build_bus_arrangements (std::vector<BusRequest> const& busses, bool allow_kMono)
 	return out;
 }
 
+std::vector<BusRequest>
+distribute_bus_requests (int32_t main_budget,
+                         std::vector<BusSpec> const& busses,
+                         std::vector<int32_t> const& aux_want,
+                         bool aux_default_native)
+{
+	std::vector<BusRequest> req;
+	req.reserve (busses.size ());
+	size_t aux_idx = 0;
+	for (std::vector<BusSpec>::const_iterator i = busses.begin (); i != busses.end (); ++i) {
+		int32_t want;
+		if (i->is_aux) {
+			if (aux_idx < aux_want.size ()) {
+				want = aux_want[aux_idx];
+			} else {
+				want = aux_default_native ? i->native_chn : 0;
+			}
+			++aux_idx;
+		} else {
+			want = i->native_chn < main_budget ? i->native_chn : main_budget;
+			if (want < 0) {
+				want = 0;
+			}
+			main_budget -= want;
+		}
+		req.push_back (BusRequest (i->native_chn, want, i->is_aux));
+	}
+	return req;
+}
+
 int32_t
 channel_count (uint64_t arrangement)
 {

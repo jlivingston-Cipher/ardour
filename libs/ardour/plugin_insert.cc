@@ -2298,8 +2298,25 @@ PluginInsert::can_support_io_configuration (const ChanCount& in, ChanCount& out)
 
 		DEBUG_TRACE (DEBUG::ChanMapping, string_compose ("%1: Request Bus layout in = %2 sc = %3 out = %4\n", name(), request_in, sc, request_out));
 
+		/* P0.2: per-bus optional-IO request. PluginInsert currently models a
+		 * single optional input bus (the sidechain), so aux_in holds 0 or 1
+		 * entries; the vector interface lets that grow to N discrete input
+		 * busses later without another interface change. An empty aux_out means
+		 * "offer every optional output bus at its native width" — this is what
+		 * lets a VST3 plugin that emits on an aux output bus (IEM/SPARTA
+		 * decoders) negotiate that extra bus. For non-VST3 plugins the base
+		 * Plugin::request_bus_layout folds this straight back to the scalar
+		 * (request_in, sc, request_out) call, so their behaviour is unchanged;
+		 * for VST3 the single-sidechain case produces an identical arrangement
+		 * to the old scalar path (see test_vst3_bus_arrangement.cc parity row). */
+		std::vector<ChanCount> aux_in;
+		if (_sidechain) {
+			aux_in.push_back (sc);
+		}
+		std::vector<ChanCount> aux_out; /* empty => aux output busses offered at native width */
+
 		for (auto const& p : _plugins) {
-			p->request_bus_layout (request_in, sc, request_out);
+			p->request_bus_layout (request_in, aux_in, request_out, aux_out);
 		}
 
 		if (input_streams != natural_input_streams () || output_streams != natural_output_streams ()) {

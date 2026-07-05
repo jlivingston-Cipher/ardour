@@ -317,6 +317,23 @@ public:
 	virtual bool match_variable_io (ChanCount& /*in*/, ChanCount& /*aux_in*/, ChanCount& /*out*/) { return false; }
 	virtual void request_bus_layout (ChanCount const& /*in*/, ChanCount const& /*aux_in*/, ChanCount const& /*out*/) { }
 
+	/* P0.2: per-bus optional-IO negotiation. aux_in[i] / aux_out[i] describe the
+	 * i-th optional (aux) bus on each direction, so a host can request several
+	 * discrete optional busses instead of one merged sidechain. The default
+	 * implementation folds to the scalar form above (aux inputs summed, no aux
+	 * output), so any plugin type that does not override it is unaffected. VST3
+	 * overrides this to honour each bus individually. */
+	virtual void request_bus_layout (ChanCount const& in,
+	                                 std::vector<ChanCount> const& aux_in,
+	                                 ChanCount const& out,
+	                                 std::vector<ChanCount> const& /*aux_out*/) {
+		ChanCount merged_aux_in;
+		for (std::vector<ChanCount>::const_iterator i = aux_in.begin (); i != aux_in.end (); ++i) {
+			merged_aux_in += *i;
+		}
+		request_bus_layout (in, merged_aux_in, out);
+	}
+
 	virtual ChanCount output_streams () const;
 	virtual ChanCount input_streams () const;
 

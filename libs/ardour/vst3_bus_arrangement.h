@@ -51,6 +51,32 @@ struct BusRequest {
 		: native_chn (native), requested_chn (requested), is_aux (aux) {}
 };
 
+/* Ordered description of one direction's busses as the plugin advertises them:
+ * each entry is a native width and whether the bus is optional (kAux). */
+struct BusSpec {
+	int32_t native_chn;
+	bool    is_aux;
+
+	BusSpec (int32_t native, bool aux)
+		: native_chn (native), is_aux (aux) {}
+};
+
+/* Turn a per-direction bus list into per-bus BusRequests.
+ *
+ * Main (kMain) busses share `main_budget` in order: each takes up to its native
+ * width, then the remainder passes to the next main bus — the same distribution
+ * the legacy scalar loop performed by right-shifting the packed budget. Each aux
+ * (kAux) bus takes its own requested width from aux_want[k] (k = the aux bus's
+ * ordinal among aux busses). If aux_want has no entry for an aux bus, it gets
+ * its native width when aux_default_native is true (OUTPUT policy: offer the
+ * bus at full width) or 0 otherwise (INPUT policy: don't feed an unrequested
+ * bus). Requested widths are clamped to native by build_bus_arrangements. */
+std::vector<BusRequest>
+distribute_bus_requests (int32_t main_budget,
+                         std::vector<BusSpec> const& busses,
+                         std::vector<int32_t> const& aux_want,
+                         bool aux_default_native);
+
 /* Build one SpeakerArrangement per bus, in order.
  *
  * For each bus the active width is clamp(requested_chn, 0, native_chn); the

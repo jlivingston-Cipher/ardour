@@ -304,6 +304,25 @@ VST3Plugin::request_bus_layout (ChanCount const& in, ChanCount const& aux_in, Ch
 	_plug->request_bus_layout (in.n_audio (), aux_in.n_audio (), out.n_audio ());
 }
 
+void
+VST3Plugin::request_bus_layout (ChanCount const& in, std::vector<ChanCount> const& aux_in,
+                                ChanCount const& out, std::vector<ChanCount> const& aux_out)
+{
+	/* P0.2: forward the per-bus request, reducing each aux ChanCount to its
+	 * audio channel width for the SpeakerArrangement layer. */
+	std::vector<int32_t> ai;
+	ai.reserve (aux_in.size ());
+	for (std::vector<ChanCount>::const_iterator i = aux_in.begin (); i != aux_in.end (); ++i) {
+		ai.push_back ((int32_t) i->n_audio ());
+	}
+	std::vector<int32_t> ao;
+	ao.reserve (aux_out.size ());
+	for (std::vector<ChanCount>::const_iterator i = aux_out.begin (); i != aux_out.end (); ++i) {
+		ao.push_back ((int32_t) i->n_audio ());
+	}
+	_plug->request_bus_layout (in.n_audio (), ai, out.n_audio (), ao);
+}
+
 bool
 VST3Plugin::reconfigure_io (ChanCount in, ChanCount aux_in, ChanCount out)
 {
@@ -2425,6 +2444,85 @@ VST3PI::request_bus_layout (uint32_t in, uint32_t aux_in, uint32_t out)
 		activate ();
 	}
 
+}
+
+void
+VST3PI::request_bus_layout (uint32_t in, std::vector<int32_t> const& aux_in,
+                            uint32_t out, std::vector<int32_t> const& aux_out)
+{
+	DEBUG_TRACE (DEBUG::VST3Config, string_compose ("VST3PI::request_bus_layout (per-bus): in = %1 aux-in-busses = %2 out = %3 aux-out-busses = %4\n", in, aux_in.size (), out, aux_out.size ()));
+
+	bool was_active = _is_processing;
+	if (!deactivate ()) {
+		DEBUG_TRACE (DEBUG::VST3Config, "VST3PI::request_bus_layout (per-bus) failed to deactivate plugin\n");
+	}
+
+	typedef std::vector<Vst::SpeakerArrangement> VSTSpeakerArrangements;
+	VSTSpeakerArrangements sa_in;
+	VSTSpeakerArrangements sa_out;
+
+	/* INPUT: one arrangement per input bus. Main input bus(ses) consume the
+	 * `in` budget in order exactly as the legacy loop did (each takes up to its
+	 * native width); every kAux input bus takes its own requested width from
+	 * aux_in[k]. This is the generalisation of the scalar path's single
+	 * flattened aux to N discrete optional input busses. */
+	{
+		std::vector<ARDOUR::VST3Util::BusSpec> specs;
+		for (int32_t bn = 0; bn < _n_bus_in; ++bn) {
+			int32_t const native = _bus_channel_cnt_in[bn];
+			std::map<int, AudioBusInfo>::const_iterator bi = _bus_info_in.find (bn);
+			bool const is_aux = (bi != _bus_info_in.end () && bi->second.type == Vst::kAux);
+			specs.push_back (ARDOUR::VST3Util::BusSpec (native, is_aux));
+		}
+		/* INPUT policy: an aux input bus with no requested width stays silent
+		 * (aux_default_native = false) — never feed a bus PluginInsert isn't
+		 * driving. */
+		std::vector<ARDOUR::VST3Util::BusRequest> req_in =
+			ARDOUR::VST3Util::distribute_bus_requests ((int32_t) in, specs, aux_in, false);
+		std::vector<uint64_t> arr = ARDOUR::VST3Util::build_bus_arrangements (req_in, !_no_kMono);
+		for (size_t bn = 0; bn < arr.size (); ++bn) {
+			DEBUG_TRACE (DEBUG::VST3Config, string_compose ("VST3PI::request_bus_layout in[%1] = %2%3 (aux=%4)\n", bn, std::hex, arr[bn], req_in[bn].is_aux));
+			sa_in.push_back ((Vst::SpeakerArrangement) arr[bn]);
+		}
+	}
+
+	/* OUTPUT: identical policy to the shipped scalar path — main busses consume
+	 * the `out` budget in order, every kAux output bus is offered at its own
+	 * requested width (aux_out[k], defaulting to native when unspecified). */
+	{
+		std::vector<ARDOUR::VST3Util::BusSpec> specs;
+		for (int32_t bn = 0; bn < _n_bus_out; ++bn) {
+			int32_t const native = _bus_channel_cnt_out[bn];
+			std::map<int, AudioBusInfo>::const_iterator bi = _bus_info_out.find (bn);
+			bool const is_aux = (bi != _bus_info_out.end () && bi->second.type == Vst::kAux);
+			specs.push_back (ARDOUR::VST3Util::BusSpec (native, is_aux));
+		}
+		/* OUTPUT policy: an aux output bus with no explicit request is offered at
+		 * its native width (aux_default_native = true) so aux-output plugins can
+		 * negotiate it; main busses share the `out` budget in order. */
+		std::vector<ARDOUR::VST3Util::BusRequest> req_out =
+			ARDOUR::VST3Util::distribute_bus_requests ((int32_t) out, specs, aux_out, true);
+		std::vector<uint64_t> arr = ARDOUR::VST3Util::build_bus_arrangements (req_out, !_no_kMono);
+		for (size_t bn = 0; bn < arr.size (); ++bn) {
+			DEBUG_TRACE (DEBUG::VST3Config, string_compose ("VST3PI::request_bus_layout out[%1] = %2%3 (aux=%4)\n", bn, std::hex, arr[bn], req_out[bn].is_aux));
+			sa_out.push_back ((Vst::SpeakerArrangement) arr[bn]);
+		}
+	}
+
+	Vst::SpeakerArrangement null_arrangement = {};
+#ifndef NDEBUG
+	tresult rv =
+#endif
+	_processor->setBusArrangements (sa_in.size () > 0 ? &sa_in[0] : &null_arrangement, sa_in.size (),
+	                                sa_out.size () > 0 ? &sa_out[0] : &null_arrangement, sa_out.size ());
+
+	DEBUG_TRACE (DEBUG::VST3Config, string_compose ("VST3PI::request_bus_layout (per-bus) setBusArrangements ins = %1 outs = %2 | rv = %3\n", sa_in.size (), sa_out.size (), rv));
+
+	query_io_config ();
+
+	if (was_active) {
+		activate ();
+	}
 }
 
 void

@@ -217,6 +217,12 @@ public:
 	void set_non_realtime (bool);
 
 	void request_bus_layout (uint32_t main_in, uint32_t aux_in, uint32_t main_out);
+	/* P0.2: per-bus form. aux_in[k]/aux_out[k] = requested channel width of the
+	 * k-th aux bus (in _bus_info_* order). Each optional bus — input beyond the
+	 * first, or any output — gets its own arrangement via vst3_bus_arrangement,
+	 * instead of the scalar path's single flattened aux-in / no aux-out. */
+	void request_bus_layout (uint32_t main_in, std::vector<int32_t> const& aux_in,
+	                         uint32_t main_out, std::vector<int32_t> const& aux_out);
 	void enable_io (std::vector<bool> const&, std::vector<bool> const&, bool force = false);
 
 	void process (float** ins, float** outs, uint32_t n_samples);
@@ -454,6 +460,8 @@ public:
 	PluginOutputConfiguration   possible_output () const;
 
 	void request_bus_layout (ChanCount const& /*in*/, ChanCount const& /*aux_in*/, ChanCount const& /*out*/);
+	void request_bus_layout (ChanCount const& in, std::vector<ChanCount> const& aux_in,
+	                         ChanCount const& out, std::vector<ChanCount> const& aux_out); /* P0.2 per-bus */
 	bool reconfigure_io (ChanCount /*in*/, ChanCount /*aux_in*/, ChanCount /*out*/);
 
 	ChanCount output_streams () const;
