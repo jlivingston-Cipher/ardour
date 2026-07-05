@@ -269,6 +269,61 @@ PluginInsert::del_sidechain ()
 	return true;
 }
 
+bool
+PluginInsert::add_aux_input (uint32_t bus_index, uint32_t n_audio, uint32_t n_midi)
+{
+	/* Caller must not hold the process lock (add_port() takes it), exactly as
+	 * add_sidechain() requires. Bus 0 IS the classic sidechain. */
+	if (bus_index == 0) {
+		return add_sidechain (n_audio, n_midi);
+	}
+	/* optional input busses are appended contiguously after bus 0, so a new
+	 * bus index must equal the current bus count and bus 0 must already exist. */
+	if (!_sidechain || bus_index != n_aux_in_busses ()) {
+		return false;
+	}
+	std::ostringstream n;
+	if (n_audio == 0 && n_midi == 0) {
+		n << "TO BE RESET FROM XML";
+	} else if (owner()) {
+		n << "SC " << owner()->name() << "/" << name() << " " << bus_index << " " << Session::next_name_id ();
+	} else {
+		n << "toBeRenamed" << id().to_s() << "-" << bus_index;
+	}
+	std::shared_ptr<SideChain> sc (new SideChain (_session, n.str ()));
+	sc->activate ();
+	for (uint32_t i = 0; i < n_audio; ++i) {
+		sc->input()->add_port ("", DataType::AUDIO); // add a port, don't connect.
+	}
+	for (uint32_t i = 0; i < n_midi; ++i) {
+		sc->input()->add_port ("", DataType::MIDI); // add a port, don't connect.
+	}
+	_aux_in_extra.push_back (sc);
+	PluginConfigChanged (); /* EMIT SIGNAL */
+	return true;
+}
+
+bool
+PluginInsert::del_aux_input (uint32_t bus_index)
+{
+	if (bus_index == 0) {
+		/* removing bus 0 while higher busses exist would renumber them;
+		 * defer that reordering to the Route/GUI layer (P0.2 step 4). */
+		if (!_aux_in_extra.empty ()) {
+			return false;
+		}
+		return del_sidechain ();
+	}
+	const size_t k = bus_index - 1;
+	/* only the highest bus may be removed, to keep indices contiguous. */
+	if (k + 1 != _aux_in_extra.size ()) {
+		return false;
+	}
+	_aux_in_extra.pop_back ();
+	PluginConfigChanged (); /* EMIT SIGNAL */
+	return true;
+}
+
 void
 PluginInsert::update_sidechain_name ()
 {
@@ -1325,6 +1380,10 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 		// TODO we need delaylines here for latency compensation
 		_sidechain->run (bufs, start_sample, end_sample, speed, nframes, true);
 	}
+	/* P0.2: collect any additional optional-input busses (bus >= 1). */
+	for (std::vector<std::shared_ptr<SideChain> >::const_iterator i = _aux_in_extra.begin (); i != _aux_in_extra.end (); ++i) {
+		(*i)->run (bufs, start_sample, end_sample, speed, nframes, true);
+	}
 
 	int canderef (1);
 	if (_stat_reset.compare_exchange_strong (canderef, 0)) {
@@ -2033,6 +2092,20 @@ PluginInsert::configure_io (ChanCount in, ChanCount out)
 		_sidechain->input ()-> set_pretty_name (string_compose (_("SC %1"), name ()));
 	}
 
+	/* P0.2: configure any additional optional-input busses. Their ports are
+	 * appended after bus 0, so the aux port block stays contiguous and the
+	 * total aux width (aux_in) handed to the plugin covers every bus. With no
+	 * extra busses this loop is a no-op and behaviour is unchanged. */
+	for (std::vector<std::shared_ptr<SideChain> >::const_iterator i = _aux_in_extra.begin (); i != _aux_in_extra.end (); ++i) {
+		if (!(*i)->configure_io (in, out)) {
+			DEBUG_TRACE (DEBUG::ChanMapping, "Aux-input bus configuration failed\n");
+			return false;
+		}
+		_configured_internal += (*i)->input()->n_ports();
+		aux_in += (*i)->input()->n_ports();
+		(*i)->input ()->set_pretty_name (string_compose (_("SC %1"), name ()));
+	}
+
 	/* get plugin configuration */
 	_match = private_can_support_io_configuration (in, out); // sets out
 #ifndef NDEBUG
@@ -2313,7 +2386,19 @@ PluginInsert::can_support_io_configuration (const ChanCount& in, ChanCount& out)
 		if (_sidechain) {
 			aux_in.push_back (sc);
 		}
+		/* P0.2: one entry per additional optional input bus, in bus order,
+		 * so each negotiates its own width. Empty _aux_in_extra reduces this
+		 * to the single-element vector session 9 already shipped. */
+		for (std::vector<std::shared_ptr<SideChain> >::const_iterator i = _aux_in_extra.begin (); i != _aux_in_extra.end (); ++i) {
+			ChanCount scx;
+			(*i)->can_support_io_configuration (scx, scx);
+			aux_in.push_back (scx);
+		}
 		std::vector<ChanCount> aux_out; /* empty => aux output busses offered at native width */
+		aux_out.reserve (_aux_out_layout.size ());
+		for (std::vector<ChanCount>::const_iterator i = _aux_out_layout.begin (); i != _aux_out_layout.end (); ++i) {
+			aux_out.push_back (*i);
+		}
 
 		for (auto const& p : _plugins) {
 			p->request_bus_layout (request_in, aux_in, request_out, aux_out);
@@ -2691,6 +2776,28 @@ PluginInsert::state () const
 		node.add_child_nocopy (_sidechain->get_state ());
 	}
 
+	/* P0.2 (session file >= 7004): persist optional input busses beyond bus 0
+	 * as indexed <AuxInput> nodes wrapping the SideChain's Processor state.
+	 * Bus 0 remains under the legacy Processor node above, so a pre-7004
+	 * Ardour still loads it and simply ignores these extra nodes. */
+	for (uint32_t k = 0; k < _aux_in_extra.size (); ++k) {
+		XMLNode* aux = new XMLNode (X_("AuxInput"));
+		aux->set_property ("index", (uint32_t) (k + 1));
+		aux->add_child_nocopy (_aux_in_extra[k]->get_state ());
+		node.add_child_nocopy (*aux);
+	}
+	if (!_aux_out_layout.empty ()) {
+		XMLNode* al = new XMLNode (X_("AuxOutputLayout"));
+		for (uint32_t k = 0; k < _aux_out_layout.size (); ++k) {
+			XMLNode* b = new XMLNode (X_("Bus"));
+			b->set_property ("index", k);
+			b->set_property ("audio", _aux_out_layout[k].n_audio ());
+			b->set_property ("midi", _aux_out_layout[k].n_midi ());
+			al->add_child_nocopy (*b);
+		}
+		node.add_child_nocopy (*al);
+	}
+
 	_plugins[0]->set_insert_id(this->id());
 	node.add_child_nocopy (_plugins[0]->get_state());
 
@@ -2875,6 +2982,44 @@ PluginInsert::set_state(const XMLNode& node, int version)
 				_sidechain->set_state (**i, version);
 			} else {
 				update_sidechain_name ();
+			}
+		}
+
+		/* P0.2: optional input busses beyond bus 0 (session file >= 7004).
+		 * Nodes are written in ascending index order, so appending as we see
+		 * them keeps the vector contiguous. Pre-7004 sessions have no such
+		 * nodes, so this whole branch is inert for them. */
+		if (version >= 7004 && (*i)->name () == X_("AuxInput")) {
+			uint32_t bus_index = 0;
+			(*i)->get_property ("index", bus_index);
+			if (bus_index >= 1 && n_aux_in_busses () == bus_index && !(*i)->children ().empty ()) {
+				XMLNode* scnode = (*i)->children ().front ();
+				if (regenerate_xml_or_string_ids ()) {
+					add_aux_input_from_xml (**i, version, bus_index);
+				} else {
+					add_aux_input (bus_index, 0, 0);
+					if (_aux_in_extra.size () == bus_index) {
+						_aux_in_extra.back ()->set_state (*scnode, version);
+					}
+				}
+			}
+		}
+
+		/* P0.2: optional OUTPUT bus widths offered to the plugin. */
+		if (version >= 7004 && (*i)->name () == X_("AuxOutputLayout")) {
+			_aux_out_layout.clear ();
+			XMLNodeList bl = (*i)->children ();
+			for (XMLNodeConstIterator bi = bl.begin (); bi != bl.end (); ++bi) {
+				if ((*bi)->name () != X_("Bus")) {
+					continue;
+				}
+				uint32_t a = 0, m = 0;
+				(*bi)->get_property ("audio", a);
+				(*bi)->get_property ("midi", m);
+				ChanCount c;
+				c.set (DataType::AUDIO, a);
+				c.set (DataType::MIDI, m);
+				_aux_out_layout.push_back (c);
 			}
 		}
 	}
@@ -3167,6 +3312,43 @@ PluginInsert::add_sidechain_from_xml (const XMLNode& node, int version)
 	}
 
 	add_sidechain (audio, midi);
+}
+
+void
+PluginInsert::add_aux_input_from_xml (const XMLNode& node, int version, uint32_t bus_index)
+{
+	if (version < 7004 || bus_index == 0) {
+		return;
+	}
+	/* node is <AuxInput index="k">; its single child is the SideChain
+	 * Processor node, structured exactly like the legacy sidechain node. */
+	if (node.children ().empty ()) {
+		return;
+	}
+	const XMLNode* scnode = node.children ().front ();
+
+	XMLNodeList nlist = scnode->children ();
+	if (nlist.size () == 0) {
+		return;
+	}
+
+	uint32_t audio = 0;
+	uint32_t midi = 0;
+
+	XMLNodeConstIterator it = nlist.front ()->children ().begin ();
+	for ( ; it != nlist.front ()->children ().end (); ++ it) {
+		if ((*it)->name () == "Port") {
+			DataType type (DataType::NIL);
+			(*it)->get_property ("type", type);
+			if (type == DataType::AUDIO) {
+				++audio;
+			} else if (type == DataType::MIDI) {
+				++midi;
+			}
+		}
+	}
+
+	add_aux_input (bus_index, audio, midi);
 }
 
 bool

@@ -150,13 +150,16 @@ public:
 	/** plugin ports marked as sidechain */
 	ChanCount sidechain_input_pins() const;
 
-	/** Plugin-Insert IO sidechain ports */
+	/** Plugin-Insert IO sidechain ports (summed over every optional input bus) */
 	ChanCount sidechain_input_ports() const {
+		ChanCount c;
 		if (_sidechain) {
-			return _sidechain->input ()->n_ports ();
-		} else {
-			return ChanCount ();
+			c += _sidechain->input ()->n_ports ();
 		}
+		for (std::vector<std::shared_ptr<SideChain> >::const_iterator i = _aux_in_extra.begin (); i != _aux_in_extra.end (); ++i) {
+			c += (*i)->input ()->n_ports ();
+		}
+		return c;
 	}
 
 	const ChanCount& required_buffers () const { return _required_buffers; }
@@ -176,6 +179,34 @@ public:
 	bool del_sidechain ();
 	void update_sidechain_name ();
 	std::shared_ptr<SideChain> sidechain () const { return _sidechain; }
+
+	/* P0.2: N optional input busses. Bus 0 is the classic sidechain
+	 * (_sidechain); busses >= 1 are held in _aux_in_extra. These accessors
+	 * present a uniform, index-based view for the pin-mapping GUI and for
+	 * per-bus negotiation, without disturbing any existing sidechain caller
+	 * (all of which keep operating on bus 0 through the members above). */
+	uint32_t n_aux_in_busses () const {
+		return (_sidechain ? 1 : 0) + _aux_in_extra.size ();
+	}
+	std::shared_ptr<SideChain> aux_in (size_t bus) const {
+		if (bus == 0) {
+			return _sidechain;
+		}
+		if (bus - 1 < _aux_in_extra.size ()) {
+			return _aux_in_extra[bus - 1];
+		}
+		return std::shared_ptr<SideChain> ();
+	}
+	ChanCount aux_input_ports (size_t bus) const {
+		std::shared_ptr<SideChain> sc = aux_in (bus);
+		return sc ? sc->input ()->n_ports () : ChanCount ();
+	}
+	/** Add the bus_index-th optional input bus. bus_index must equal the
+	 *  current bus count (append only); bus 0 delegates to add_sidechain(). */
+	bool add_aux_input (uint32_t bus_index, uint32_t n_audio = 1, uint32_t n_midi = 0);
+	bool del_aux_input (uint32_t bus_index);
+	/** Optional output bus widths offered to the plugin (empty => native). */
+	const std::vector<ChanCount>& aux_out_layout () const { return _aux_out_layout; }
 	// end C++ class slavery!
 
 	uint32_t get_count  () const { return _plugins.size(); }
@@ -287,6 +318,15 @@ private:
 	Plugins _plugins;
 
 	std::shared_ptr<SideChain> _sidechain;
+	/* P0.2: optional input busses beyond bus 0 (bus 0 == _sidechain). Kept
+	 * separate from _sidechain so every existing single-sidechain code path
+	 * stays byte-identical; n_aux_in_busses()/aux_in() unify the two. */
+	std::vector<std::shared_ptr<SideChain> > _aux_in_extra;
+	/* P0.2: optional OUTPUT bus widths offered to the plugin. Empty means
+	 * "offer each optional output bus at its native width" (the default that
+	 * lets aux-output decoders negotiate). Currently informational/persisted;
+	 * the host reads native widths directly during negotiation. */
+	std::vector<ChanCount> _aux_out_layout;
 	uint32_t _sc_playback_latency;
 	uint32_t _sc_capture_latency;
 	uint32_t _plugin_signal_latency;
@@ -377,6 +417,7 @@ private:
 	void plugin_removed (std::weak_ptr<Plugin>);
 
 	void add_sidechain_from_xml (const XMLNode& node, int version);
+	void add_aux_input_from_xml (const XMLNode& node, int version, uint32_t bus_index);
 
 	void start_touch (uint32_t param_id);
 	void end_touch (uint32_t param_id);

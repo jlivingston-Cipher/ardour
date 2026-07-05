@@ -7,7 +7,11 @@ import os
 import re
 
 # default state file version for this build
-CURRENT_SESSION_FILE_VERSION = 7003
+# 7004 (P0.2): indexed <AuxInput> nodes persist optional input busses beyond
+# bus 0. Pre-7004 sessions have only the legacy sidechain Processor node and
+# load unchanged; a 7004 writer keeps bus 0 under that legacy node too, so
+# older Ardour still opens the session (ignoring the extra busses).
+CURRENT_SESSION_FILE_VERSION = 7004
 
 I18N_PACKAGE = 'ardour'
 
