@@ -51,6 +51,8 @@
 #include "ardour/vst3_module.h"
 #include "ardour/vst3_plugin.h"
 
+#include "vst3_bus_arrangement.h" /* P0.2: per-bus SpeakerArrangement builder */
+
 #include "pbd/i18n.h"
 
 using namespace PBD;
@@ -2374,27 +2376,37 @@ VST3PI::request_bus_layout (uint32_t in, uint32_t aux_in, uint32_t out)
 		}
 	}
 
-	sa = ((uint64_t)1 << out) - 1;
-	if (out == 1 /*Vst::SpeakerArr::kSpeakerL */ && !_no_kMono) {
-		sa = Vst::SpeakerArr::kMono; /* 1 << 19 */
-	} else if (out > 63) {
-		sa = 0xffffffffffffffff;
-	}
-
-	while (sa_out.size () < (VSTSpeakerArrangements::size_type) _n_bus_out) {
-		size_t  const bn    = sa_out.size ();
-		int32_t const n_chn = _bus_channel_cnt_out[bn];
-
-		Vst::SpeakerArrangement s = sa;
-
-		if (n_chn > 0) {
-			s &= ((uint64_t)1 << n_chn) - 1;
+	/* P0.2: build one arrangement per OUTPUT bus, honouring aux output busses.
+	 * The previous single-budget loop distributed `out` across the busses in
+	 * order, so every aux output bus was starved (the main busses consumed the
+	 * whole budget first). We now give each aux output bus its native width,
+	 * which lets plugins that emit ambisonics/objects on an aux output
+	 * (IEM/SPARTA decoders) negotiate correctly. Main output busses keep the
+	 * exact packed-budget behaviour, so single-bus plugins are unchanged
+	 * (verified against the legacy algorithm in test_vst3_bus_arrangement.cc). */
+	{
+		std::vector<ARDOUR::VST3Util::BusRequest> req_out;
+		int32_t main_budget = (int32_t) out;
+		for (int32_t bn = 0; bn < _n_bus_out; ++bn) {
+			int32_t const native = _bus_channel_cnt_out[bn];
+			std::map<int, AudioBusInfo>::const_iterator bi = _bus_info_out.find (bn);
+			bool const is_aux = (bi != _bus_info_out.end () && bi->second.type == Vst::kAux);
+			int32_t want;
+			if (is_aux) {
+				want = native; /* offer the aux output bus at full width */
+			} else {
+				want = native < main_budget ? native : main_budget;
+				if (want < 0) {
+					want = 0;
+				}
+				main_budget -= want;
+			}
+			req_out.push_back (ARDOUR::VST3Util::BusRequest (native, want, is_aux));
 		}
-
-		DEBUG_TRACE (DEBUG::VST3Config, string_compose ("VST3PI::request_bus_layout bus-width = %1 ; out[%2] = %3%4 \n", n_chn, bn, std::hex, s));
-		sa_out.push_back (s);
-		if (n_chn > 0) {
-			sa = sa >> n_chn;
+		std::vector<uint64_t> arr = ARDOUR::VST3Util::build_bus_arrangements (req_out, !_no_kMono);
+		for (size_t bn = 0; bn < arr.size (); ++bn) {
+			DEBUG_TRACE (DEBUG::VST3Config, string_compose ("VST3PI::request_bus_layout out[%1] = %2%3 (aux=%4)\n", bn, std::hex, arr[bn], req_out[bn].is_aux));
+			sa_out.push_back ((Vst::SpeakerArrangement) arr[bn]);
 		}
 	}
 

@@ -153,6 +153,18 @@ public:
 	std::map<int, AudioBusInfo> const& bus_info_in () const { return _bus_info_in; }
 	std::map<int, AudioBusInfo> const& bus_info_out () const { return _bus_info_out; }
 
+	/* P0.2: per-bus aux introspection. The flattened scalars
+	 * (n_audio_aux_in()/out()) collapse every optional bus into one number;
+	 * these expose how many *discrete* aux busses exist on each direction, and
+	 * each one's native channel width, so an N-bus optional-IO model in
+	 * PluginInsert can request each aux bus individually instead of one merged
+	 * sidechain. No behaviour change — pure read-outs over the _bus_info_* maps
+	 * already populated by count_channels(). */
+	int32_t n_aux_busses_in () const { return count_aux_busses (_bus_info_in); }
+	int32_t n_aux_busses_out () const { return count_aux_busses (_bus_info_out); }
+	int32_t aux_bus_channels_in (int32_t nth_aux) const { return nth_aux_channels (_bus_info_in, nth_aux); }
+	int32_t aux_bus_channels_out (int32_t nth_aux) const { return nth_aux_channels (_bus_info_out, nth_aux); }
+
 	/* MIDI/Event interface */
 	void cycle_start ();
 	void add_event (Evoral::Event<samplepos_t> const&, int32_t bus);
@@ -352,6 +364,32 @@ private:
 
 	std::map<int, AudioBusInfo> _bus_info_in;
 	std::map<int, AudioBusInfo> _bus_info_out;
+
+	/* P0.2 helpers backing the n_aux_busses_ and aux_bus_channels_ accessors. */
+	static int32_t count_aux_busses (std::map<int, AudioBusInfo> const& bi)
+	{
+		int32_t n = 0;
+		for (std::map<int, AudioBusInfo>::const_iterator i = bi.begin (); i != bi.end (); ++i) {
+			if (i->second.type == Vst::kAux) {
+				++n;
+			}
+		}
+		return n;
+	}
+	static int32_t nth_aux_channels (std::map<int, AudioBusInfo> const& bi, int32_t nth_aux)
+	{
+		int32_t n = 0;
+		for (std::map<int, AudioBusInfo>::const_iterator i = bi.begin (); i != bi.end (); ++i) {
+			if (i->second.type != Vst::kAux) {
+				continue;
+			}
+			if (n == nth_aux) {
+				return i->second.n_chn;
+			}
+			++n;
+		}
+		return -1;
+	}
 
 	std::map<int, int32_t> _bus_channel_cnt_in;
 	std::map<int, int32_t> _bus_channel_cnt_out;
